@@ -1,10 +1,12 @@
 const vscode = require('vscode');
 const path = require('path');
 const os = require('os');
+const fs = require('fs');
 
 const config = () => vscode.workspace.getConfiguration('autoBookmarks');
 const esc = s => String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function allowed(doc){ const xs=config().get('fileTypes',[]); return !xs.length || xs.includes(path.extname(doc.fileName).toLowerCase()); }
+function allowedName(name){ const xs=config().get('fileTypes',[]); return !xs.length || xs.includes(path.extname(name).toLowerCase()); }
+function allowed(doc){ return allowedName(doc.fileName); }
 
 // ---------------------------------------------------------------------------
 // Scanning: single regex pass, per-document-version cache, file size guard
@@ -83,12 +85,12 @@ function getMatcher(markers, caseSensitive){
   return matcherCache.matcher;
 }
 
-function runScan(doc, matcher, caseSensitive){
-  const text = doc.getText();
+function runScan(src, matcher, caseSensitive){
+  const text = src.text;
   const { regex, keys, keyIndex, labels } = matcher;
   const groupByLabel = new Map(labels.map(label => [label, { marker: label, hits: [] }])); // fresh result groups for every scan
   const nextFree = new Array(keys.length).fill(0); // a marker never matches inside its own previous match (as indexOf + length did)
-  const file = doc.fileName;
+  const file = src.file;
   let lastLine = -1, lastPreview = '';
   let match;
   regex.lastIndex = 0;
@@ -104,16 +106,24 @@ function runScan(doc, matcher, caseSensitive){
       if (index < nextFree[kid]) continue;
       nextFree[kid] = index + keys[kid].length;
       if (pos === null) {
-        pos = doc.positionAt(index);
+        pos = src.positionAt(index);
         if (pos.line !== lastLine) { // several hits on one line share one preview string
           lastLine = pos.line;
-          lastPreview = doc.lineAt(pos.line).text.trim().substring(0, PREVIEW_MAX_LENGTH);
+          lastPreview = src.lineText(pos.line).trim().substring(0, PREVIEW_MAX_LENGTH);
         }
       }
-      for (const label of keys[kid].labels) groupByLabel.get(label).hits.push({ marker: label, file, line: pos.line, character: pos.character, preview: lastPreview });
+      for (const label of keys[kid].labels) {
+        const hit = { marker: label, file, line: pos.line, character: pos.character, preview: lastPreview };
+        if (src.unsynced) hit.unsynced = true; // the document is not known to VS Code's extension host: open it with vscode.open
+        groupByLabel.get(label).hits.push(hit);
+      }
     }
   }
   return labels.map(label => groupByLabel.get(label)).filter(group => group.hits.length);
+}
+
+function docSource(doc){
+  return { text: doc.getText(), file: doc.fileName, positionAt: i => doc.positionAt(i), lineText: l => doc.lineAt(l).text };
 }
 
 function scanDocument(doc){
@@ -125,7 +135,7 @@ function scanDocument(doc){
     const c = config();
     const caseSensitive = c.get('caseSensitive', true);
     const matcher = getMatcher(getBookmarks().markers, caseSensitive); // markers = ACTIVE entries only
-    if (matcher) result = runScan(doc, matcher, caseSensitive);
+    if (matcher) result = runScan(docSource(doc), matcher, caseSensitive);
   }
   cacheSet(key, result);
   return result;
@@ -135,7 +145,81 @@ function scanDocument(doc){
 let scanKey = null;
 const currentScanKey = () => JSON.stringify([getBookmarks().markers, config().get('caseSensitive', true), maxFileSizeMB()]);
 
+// ---------------------------------------------------------------------------
+// Files VS Code does not give to extensions.
+// VS Code only synchronizes documents up to 50 MB with the extension host ("Files above 50MB cannot be synchronized with
+// extensions"). For a bigger file there is no TextDocument and no activeTextEditor, so nothing can be scanned through the API.
+// For the active tab of such a file the text is read from disk instead (local files, UTF-8, the saved content). The tree and
+// the badge work; without a TextEditor there are no line highlights or ruler marks for these files.
+// ---------------------------------------------------------------------------
+const LARGE_FILE_HARD_LIMIT_MB = 400; // even with maxFileSizeMB = 0: one string must stay far below V8's string length limit
+const LARGE_PREVIEW_SCAN = 1000;
+let largeState = null;  // { key, scanKey, statKey, groups } of the last scanned unsynced file
+let largeRun = 0, largeBusy = null;
+
+function textSource(text, file){
+  let nextNl = text.indexOf('\n'), lineStart = 0, line = 0; // matches arrive in increasing order, so lines are counted incrementally
+  return {
+    text, file, unsynced: true,
+    positionAt(index){
+      if (index < lineStart) { nextNl = text.indexOf('\n'); lineStart = 0; line = 0; }
+      while (nextNl !== -1 && nextNl < index) { line++; lineStart = nextNl + 1; nextNl = text.indexOf('\n', lineStart); }
+      return { line, character: index - lineStart };
+    },
+    lineText(){ return text.slice(lineStart, Math.min(nextNl === -1 ? text.length : nextNl, lineStart + LARGE_PREVIEW_SCAN)); } // only asked for the line positionAt just returned
+  };
+}
+
+// The active tab, when it is a local text file that VS Code did not hand to the extension host.
+function largeTarget(){
+  const group = vscode.window.tabGroups && vscode.window.tabGroups.activeTabGroup;
+  const input = group && group.activeTab && group.activeTab.input;
+  if (!input || !input.uri || input.uri.scheme !== 'file') return null;
+  if (vscode.TabInputText && !(input instanceof vscode.TabInputText)) return null;
+  const key = input.uri.toString();
+  if ((vscode.workspace.textDocuments || []).some(d => d.uri.toString() === key)) return null; // a normal document: scanned through the editor API
+  if (!allowedName(input.uri.fsPath)) return null;
+  return { key, file: input.uri.fsPath };
+}
+
+async function scanLargeFile(target, ui){
+  const run = ++largeRun;
+  let stat;
+  try { stat = await fs.promises.stat(target.file); } catch { return; }
+  if (run !== largeRun) return;
+  const statKey = stat.size + ':' + stat.mtimeMs;
+  const same = st => st && st.key === target.key && st.scanKey === scanKey && st.statKey === statKey;
+  if (same(largeState)) return;
+  const busyKey = target.key + '|' + statKey + '|' + scanKey;
+  if (largeBusy === busyKey) return; // this exact scan is already running
+  const limit = maxFileSizeMB(), capMB = limit > 0 ? Math.min(limit, LARGE_FILE_HARD_LIMIT_MB) : LARGE_FILE_HARD_LIMIT_MB;
+  let result = [];
+  if (stat.size > capMB * MB) {
+    if (!oversizedNotified.has(target.key)) {
+      oversizedNotified.add(target.key);
+      vscode.window.setStatusBarMessage(limit > 0 && limit <= LARGE_FILE_HARD_LIMIT_MB ? `Auto Bookmarks: file exceeds configured ${limit} MB limit` : `Auto Bookmarks: file is larger than ${LARGE_FILE_HARD_LIMIT_MB} MB and is not scanned`, STATUS_MESSAGE_MS);
+    }
+  } else {
+    const caseSensitive = config().get('caseSensitive', true);
+    const matcher = getMatcher(getBookmarks().markers, caseSensitive);
+    if (matcher) {
+      largeBusy = busyKey;
+      ui.setMessage('Scanning large file...');
+      try {
+        let text = await fs.promises.readFile(target.file, 'utf8');
+        if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // VS Code does not count the BOM as a character either
+        result = runScan(textSource(text, target.file), matcher, caseSensitive);
+      } catch { result = []; } finally { largeBusy = null; ui.setMessage(undefined); }
+    }
+  }
+  if (run !== largeRun) { if (!largeTarget()) return; } // superseded, but still the same file: keep the result
+  largeState = { key: target.key, scanKey, statKey, groups: result };
+  ui.redraw();
+}
+
 function groups(){
+ const big=largeTarget();
+ if(big) return largeState&&largeState.key===big.key&&largeState.scanKey===scanKey?largeState.groups:[];
  const ed=vscode.window.activeTextEditor;if(!ed||!allowed(ed.document))return [];
  return scanDocument(ed.document);
 }
@@ -149,6 +233,43 @@ const DOC_TITLE_PREFIX = '📖 ';
 const DOC_URL = /^https?:\/\//i;                  // only web links are ever opened
 const WORD_CHAR = /[\p{L}\p{N}_$]/u;
 const DEFAULT_COLOR = '#3b82f6';
+// Random colors for new bookmarks. Also embedded (via toString) into the settings page, so it must not use anything outside itself.
+function makeColorUtils(){
+  const PALETTE = ['#f59e0b','#ef4444','#10b981','#8b5cf6','#ec4899','#14b8a6','#f97316','#84cc16','#06b6d4','#a855f7','#eab308','#22c55e','#f43f5e','#6366f1','#0ea5e9','#d946ef'];
+  function hslToHex(h, s, l){
+    s /= 100; l /= 100;
+    const k = n => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
+    const f = n => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    const x = v => Math.round(255 * v).toString(16).padStart(2, '0');
+    return '#' + x(f(0)) + x(f(8)) + x(f(4));
+  }
+  function hexToHue(hex){
+    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || '');
+    if (!m) return 0;
+    const r = parseInt(m[1], 16) / 255, g = parseInt(m[2], 16) / 255, b = parseInt(m[3], 16) / 255;
+    const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+    if (d === 0) return 0;
+    const h = (max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4) * 60;
+    return h < 0 ? h + 360 : h;
+  }
+  const hueGap = (a, b) => { const d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; };
+  // A color that is not in `used` yet: curated palette first, then random HSL, keeping the hue furthest from the used ones.
+  function randomColor(used){
+    const taken = new Set((used || []).filter(Boolean).map(c => String(c).toLowerCase()));
+    const free = PALETTE.filter(c => !taken.has(c));
+    if (free.length) return free[Math.floor(Math.random() * free.length)];
+    const hues = [...taken].map(hexToHue);
+    let best = null, bestGap = -1;
+    for (let i = 0; i < 12; i++) {
+      const c = hslToHex(Math.random() * 360, 65 + Math.random() * 20, 55 + Math.random() * 10), h = hexToHue(c);
+      const gap = hues.length ? Math.min(...hues.map(u => hueGap(u, h))) : 180;
+      if (gap > bestGap) { best = c; bestGap = gap; }
+    }
+    return best;
+  }
+  return { randomColor, hexToHue };
+}
+const colorUtils = makeColorUtils();
 let bookmarkCache = null;                         // parsed autoBookmarks.documentationLinks; rebuilt when it changes
 
 function charBefore(s, i){                        // code point that ends at index i
@@ -481,15 +602,25 @@ function settingsHtml(webview){
  const bookmarks=(Array.isArray(rawBookmarks)?rawBookmarks:[]).filter(x=>x&&typeof x==='object').map(x=>({text:typeof x.text==='string'?x.text:'',color:typeof x.color==='string'?x.color:'',url:typeof x.url==='string'?x.url:'',active:typeof x.active==='boolean'?x.active:true}));
  const model=JSON.stringify({types,cs,maxMb,bookmarks}).replace(/</g,'\\u003c');
  return `<!doctype html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
- body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background);padding:24px;max-width:850px;margin:auto}h1{font-size:22px}section{border:1px solid var(--vscode-panel-border);padding:16px;margin:14px 0;border-radius:8px}label{display:block;font-weight:600;margin:8px 0}textarea,input[type=text],input[type=number]{box-sizing:border-box;width:100%;padding:8px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border)}.actions{display:flex;gap:8px;justify-content:flex-end;position:sticky;bottom:8px;background:var(--vscode-editor-background);padding:10px}button{padding:8px 14px;border:0;border-radius:4px;background:var(--vscode-button-background);color:var(--vscode-button-foreground);cursor:pointer}small{color:var(--vscode-descriptionForeground)}#status{margin-right:auto;color:var(--vscode-testing-iconPassed)}
- .bmrow{display:grid;grid-template-columns:56px minmax(0,1.2fr) 44px 92px minmax(0,2fr) 80px;gap:10px;align-items:center;margin:8px 0}.bmhead{font-weight:600;margin-bottom:0}.bmhead .colorhead{grid-column:span 2}input[type=color]{width:44px;height:32px;padding:0;border:1px solid var(--vscode-input-border);background:transparent}#bmErr{color:var(--vscode-errorForeground);margin:6px 0}.bmrow label.act{display:flex;align-items:center;gap:4px;font-weight:400;margin:0}.bmrow.off .bm-text{opacity:.55;text-decoration:line-through}
- </style></head><body><h1>Auto Bookmarks Settings</h1><section><label>Bookmarks</label><small>Text to find in the active file, its highlight color, and an optional documentation link. Untick the Active box to stop searching for a text without deleting it. With a link, the lightbulb offers "Open Documentation" when the cursor is on an exact match.</small><div class="bmrow bmhead"><span>Active</span><span>Search Text</span><span class="colorhead">Color</span><span>Documentation URL (optional)</span><span></span></div><div id="bookmarks"></div><div id="bmErr"></div><button id="addBm" type="button">+ Add Bookmark</button></section><section><label for="types">File types</label><small>Comma separated. Empty means all file types.</small><input id="types" type="text"></section><section><label><input id="cs" type="checkbox"> Case sensitive</label></section><section><label for="maxMb">Maximum file size (MB)</label><small>Larger files are not scanned. 0 disables the limit.</small><input id="maxMb" type="number" min="0" step="any"></section><div class="actions"><span id="status"></span><button id="export" title="Writes the saved settings to a JSON file (save first to include your edits)">Export...</button><button id="import" title="Reads settings from a JSON file; you choose Replace or Merge">Import...</button><button id="reload">Discard</button><button id="save">Save settings</button></div><script>
+ body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background);margin:0;height:100%;display:flex;flex-direction:column;overflow:hidden}html{height:100%}header.top{flex:none;padding:20px 24px 0}h1{font-size:22px;margin:0}main{flex:1;min-height:0;overflow-y:auto;padding:0 24px}.wrap{max-width:850px;margin:0 auto}section{border:1px solid var(--vscode-panel-border);padding:16px;margin:14px 0;border-radius:8px}label{display:block;font-weight:600;margin:8px 0}textarea,input[type=text],input[type=number]{box-sizing:border-box;width:100%;padding:8px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border)}.actions{flex:none;display:flex;gap:8px;justify-content:flex-end;align-items:center;padding:10px 24px;border-top:1px solid var(--vscode-panel-border);background:var(--vscode-editor-background)}button{padding:8px 14px;border:0;border-radius:4px;background:var(--vscode-button-background);color:var(--vscode-button-foreground);cursor:pointer}small{color:var(--vscode-descriptionForeground)}#status{margin-right:auto;color:var(--vscode-testing-iconPassed)}
+ :root{--row-h:46px;--hdr-h:36px;--visible-rows:5}.bmlist{max-height:calc(var(--hdr-h) + var(--row-h) * var(--visible-rows));overflow-y:auto;border:1px solid var(--vscode-panel-border);border-radius:4px;margin-top:8px}.bmrow{display:grid;grid-template-columns:56px minmax(0,1.2fr) 44px 92px minmax(0,2fr) 80px;gap:10px;align-items:center;height:var(--row-h);margin:0;padding:0 8px}#bookmarks .bmrow+.bmrow{border-top:1px solid var(--vscode-panel-border)}.bmhead{font-weight:600;height:var(--hdr-h);position:sticky;top:0;z-index:1;background:var(--vscode-editor-background);border-bottom:1px solid var(--vscode-panel-border)}.bmhead .colorhead{grid-column:span 2}.bmhead .th{background:none;color:var(--vscode-foreground);padding:4px 2px;font-weight:600;text-align:left;border-radius:2px}.bmhead .th:hover{background:var(--vscode-toolbar-hoverBackground)}.bmtools{display:flex;align-items:center;gap:8px;margin-top:10px}.bmtools label{display:inline;margin:0}select{padding:6px;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,transparent)}button:disabled{opacity:.5;cursor:default}input[type=color]{width:44px;height:32px;padding:0;border:1px solid var(--vscode-input-border);background:transparent}#bmErr{color:var(--vscode-errorForeground);margin:6px 0}.bmrow label.act{display:flex;align-items:center;gap:4px;font-weight:400;margin:0}.bmrow.off .bm-text{opacity:.55;text-decoration:line-through}
+ </style></head><body><header class="top"><h1>Auto Bookmarks Settings</h1></header><main><div class="wrap"><section><label>Bookmarks</label><small>Text to find in the active file, its highlight color, and an optional documentation link. Untick the Active box to stop searching for a text without deleting it. With a link, the lightbulb offers "Open Documentation" when the cursor is on an exact match.</small><div class="bmtools"><label for="orderBy">Order by</label><select id="orderBy"><option value="">Manual</option><option value="active">Active</option><option value="text">Search Text</option><option value="color">Color</option><option value="url">Documentation URL</option></select><button id="orderDir" type="button">Ascending</button></div><div class="bmlist" id="bmList"><div class="bmrow bmhead"><button type="button" class="th" data-key="active">Active<span class="arrow"></span></button><button type="button" class="th" data-key="text">Search Text<span class="arrow"></span></button><button type="button" class="th colorhead" data-key="color">Color<span class="arrow"></span></button><button type="button" class="th" data-key="url">Documentation URL (optional)<span class="arrow"></span></button><span></span></div><div id="bookmarks"></div></div><div id="bmErr"></div><button id="addBm" type="button">+ Add Bookmark</button></section><section><label for="types">File types</label><small>Comma separated. Empty means all file types.</small><input id="types" type="text"></section><section><label><input id="cs" type="checkbox"> Case sensitive</label></section><section><label for="maxMb">Maximum file size (MB)</label><small>Larger files are not scanned. 0 disables the limit.</small><input id="maxMb" type="number" min="0" step="any"></section></div></main><div class="actions"><span id="status"></span><button id="export" title="Writes the saved settings to a JSON file (save first to include your edits)">Export...</button><button id="import" title="Reads settings from a JSON file; you choose Replace or Merge">Import...</button><button id="reload">Discard</button><button id="save">Save settings</button></div><script>
  const vscode=acquireVsCodeApi();let model=${model};
- const DEFAULT_COLOR='#3b82f6',HEX=/^#[0-9a-fA-F]{6}$/;
- function row(b){const r=document.createElement('div');r.className='bmrow';const al=document.createElement('label');al.className='act';const a=document.createElement('input');a.type='checkbox';a.className='bm-active';a.checked=b.active!==false;a.onchange=()=>r.classList.toggle('off',!a.checked);r.classList.toggle('off',!a.checked);a.title='Active';a.setAttribute('aria-label','Active');al.append(a);const t=document.createElement('input');t.type='text';t.className='bm-text';t.placeholder='GlideRecord';t.value=b.text||'';const p=document.createElement('input');p.type='color';p.className='bm-color';p.value=HEX.test(b.color||'')?b.color:DEFAULT_COLOR;const h=document.createElement('input');h.type='text';h.className='bm-hex';h.value=p.value;const u=document.createElement('input');u.type='text';u.className='bm-url';u.placeholder='https://... (optional)';u.value=b.url||'';const d=document.createElement('button');d.type='button';d.textContent='Delete';d.onclick=()=>r.remove();p.oninput=()=>{h.value=p.value};h.oninput=()=>{if(HEX.test(h.value))p.value=h.value};r.append(al,t,p,h,u,d);return r;}
- function render(m){model=m;document.getElementById('types').value=m.types.join(', ');document.getElementById('cs').checked=m.cs;document.getElementById('maxMb').value=m.maxMb;const box=document.getElementById('bookmarks');box.innerHTML='';m.bookmarks.forEach(b=>box.append(row(b)));}
+ const HEX=/^#[0-9a-fA-F]{6}$/;
+ const colorUtils=(${makeColorUtils.toString()})();
+ const usedColors=()=>[...document.querySelectorAll('#bookmarks .bm-color')].map(i=>i.value);
+ function row(b){const r=document.createElement('div');r.className='bmrow';const al=document.createElement('label');al.className='act';const a=document.createElement('input');a.type='checkbox';a.className='bm-active';a.checked=b.active!==false;a.onchange=()=>r.classList.toggle('off',!a.checked);r.classList.toggle('off',!a.checked);a.title='Active';a.setAttribute('aria-label','Active');al.append(a);const t=document.createElement('input');t.type='text';t.className='bm-text';t.placeholder='GlideRecord';t.value=b.text||'';const p=document.createElement('input');p.type='color';p.className='bm-color';p.value=HEX.test(b.color||'')?b.color:colorUtils.randomColor(usedColors());const h=document.createElement('input');h.type='text';h.className='bm-hex';h.value=p.value;const u=document.createElement('input');u.type='text';u.className='bm-url';u.placeholder='https://... (optional)';u.value=b.url||'';const d=document.createElement('button');d.type='button';d.textContent='Delete';d.onclick=()=>r.remove();p.oninput=()=>{h.value=p.value};h.oninput=()=>{if(HEX.test(h.value))p.value=h.value};r.append(al,t,p,h,u,d);return r;}
+ let sort={key:'',dir:'asc'};
+ function sortVal(r,k){return k==='active'?(r.querySelector('.bm-active').checked?0:1):k==='color'?colorUtils.hexToHue(r.querySelector('.bm-color').value):r.querySelector(k==='text'?'.bm-text':'.bm-url').value.trim();}
+ function cmpRows(a,b){const d=sort.dir==='asc'?1:-1,k=sort.key,x=sortVal(a,k),y=sortVal(b,k);if(k==='url'&&(!x||!y))return x===y?0:!x?1:-1;if(typeof x==='number'){if(x!==y)return d*(x-y);return k==='color'?d*a.querySelector('.bm-color').value.localeCompare(b.querySelector('.bm-color').value):0;}return d*x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'});}
+ function syncSort(){document.getElementById('orderBy').value=sort.key;const dir=document.getElementById('orderDir');dir.textContent=sort.dir==='asc'?'Ascending':'Descending';dir.disabled=!sort.key;document.querySelectorAll('.th').forEach(b=>{b.querySelector('.arrow').textContent=b.dataset.key===sort.key?(sort.dir==='asc'?' \u25B2':' \u25BC'):'';});}
+ function applySort(){if(sort.key){const box=document.getElementById('bookmarks');[...box.children].sort(cmpRows).forEach(r=>box.append(r));}syncSort();}
+ function render(m){model=m;sort={key:'',dir:'asc'};document.getElementById('types').value=m.types.join(', ');document.getElementById('cs').checked=m.cs;document.getElementById('maxMb').value=m.maxMb;const box=document.getElementById('bookmarks');box.innerHTML='';const used=m.bookmarks.map(b=>b.color);m.bookmarks.forEach(b=>{if(!HEX.test(b.color||'')){b={...b,color:colorUtils.randomColor(used)};used.push(b.color);}box.append(row(b));});syncSort();}
  function collect(){const out=[],seen=new Set();let bad='';document.querySelectorAll('#bookmarks .bmrow').forEach(r=>{const text=r.querySelector('.bm-text').value.trim(),url=r.querySelector('.bm-url').value.trim(),color=r.querySelector('.bm-color').value;if(!text&&!url)return;if(!text){bad=bad||'Each row needs a search text.';return;}if(seen.has(text)){bad=bad||'Duplicate search text: '+text;return;}seen.add(text);if(url&&!/^https?:[/][/]/i.test(url)){bad=bad||'Documentation URLs must start with http:// or https:// ('+text+')';return;}const e={text,active:r.querySelector('.bm-active').checked,color};if(url)e.url=url;out.push(e);});document.getElementById('bmErr').textContent=bad;return bad?null:out;}
- document.getElementById('addBm').onclick=()=>{const r=row({});document.getElementById('bookmarks').append(r);r.querySelector('.bm-text').focus();};
+ document.getElementById('addBm').onclick=()=>{const r=row({});document.getElementById('bookmarks').append(r);const l=document.getElementById('bmList');l.scrollTop=l.scrollHeight;r.querySelector('.bm-text').focus();};
+ document.querySelectorAll('.th').forEach(b=>{b.onclick=()=>{const k=b.dataset.key;sort={key:k,dir:sort.key===k&&sort.dir==='asc'?'desc':'asc'};applySort();};});
+ document.getElementById('orderBy').onchange=e=>{sort={key:e.target.value,dir:sort.dir};applySort();};
+ document.getElementById('orderDir').onclick=()=>{if(sort.key){sort={key:sort.key,dir:sort.dir==='asc'?'desc':'asc'};applySort();}};
  render(model);
  document.getElementById('save').onclick=()=>{const bookmarks=collect();if(!bookmarks)return;const fileTypes=document.getElementById('types').value.split(',').map(x=>x.trim()).filter(Boolean).map(x=>x.startsWith('.')?x.toLowerCase():'.'+x.toLowerCase());const mb=parseFloat(document.getElementById('maxMb').value);vscode.postMessage({type:'save',fileTypes,caseSensitive:document.getElementById('cs').checked,maxFileSizeMB:Number.isFinite(mb)&&mb>=0?mb:20,documentationLinks:bookmarks});};
  document.getElementById('reload').onclick=()=>vscode.postMessage({type:'reload'});
@@ -519,6 +650,8 @@ function activate(context){
  const highlightStyle=getHighlightStyle;
  const skipLine=ed=>highlightStyle()==='gutter'&&ed===vscode.window.activeTextEditor&&ed.selection&&linkEntriesAt(ed.document,ed.selection).length?ed.selection.active.line:-1;
  function updateDecorations(){
+  const big=largeTarget();
+  if(big) scanLargeFile(big,{redraw:()=>{tree.refresh();updateDecorations();},setMessage:m=>{treeView.message=m;}}).catch(()=>{});
   const data=groups(); // cached per document version: the tree, the badge and the decorations share one scan
   const count=data.reduce((total,group)=>total+group.hits.length,0);
   treeView.badge=count>0?{value:count,tooltip:`${count} bookmark match${count===1?'':'es'}`}:undefined;
@@ -531,13 +664,15 @@ function activate(context){
   vscode.commands.registerCommand('autoBookmarks.openSettings',openSettings),
   vscode.commands.registerCommand('autoBookmarks.exportSettings',()=>exportSettings(context)),
   vscode.commands.registerCommand('autoBookmarks.importSettings',importSettings),
-  vscode.commands.registerCommand('autoBookmarks.refresh',()=>{scanCache.clear();refreshNow();}),
-  vscode.commands.registerCommand('autoBookmarks.addSelectedText',async()=>{const ed=vscode.window.activeTextEditor;if(!ed||ed.selection.isEmpty){vscode.window.showWarningMessage('Select text in the editor first.');return;}const value=ed.document.getText(ed.selection).trim();if(!value)return;const c=config(), raw=c.get('documentationLinks',[]), arr=Array.isArray(raw)?raw:[];const found=arr.find(x=>x&&x.text===value);if(found&&found.active!==false){vscode.window.showInformationMessage(`Auto Bookmarks already contains: ${value}`);return;}if(found){await c.update('documentationLinks',arr.map(x=>x===found?withActive({...x,active:true}):x),vscode.ConfigurationTarget.Global);vscode.window.showInformationMessage(`Re-enabled Auto Bookmark search text: ${value}`);return;}await c.update('documentationLinks',[...arr,{text:value,active:true,color:DEFAULT_COLOR}],vscode.ConfigurationTarget.Global);scheduleRefresh();vscode.window.showInformationMessage(`Added Auto Bookmark search text: ${value}`);}),
-  vscode.commands.registerCommand('autoBookmarks.reveal',async x=>{const d=await vscode.workspace.openTextDocument(x.file),ed=await vscode.window.showTextDocument(d);const p=new vscode.Position(x.line,x.character);ed.selection=new vscode.Selection(p,p);ed.revealRange(new vscode.Range(p,p),vscode.TextEditorRevealType.InCenter);}),
+  vscode.commands.registerCommand('autoBookmarks.refresh',()=>{scanCache.clear();largeState=null;refreshNow();}),
+  vscode.commands.registerCommand('autoBookmarks.addSelectedText',async()=>{const ed=vscode.window.activeTextEditor;if(!ed||ed.selection.isEmpty){vscode.window.showWarningMessage('Select text in the editor first.');return;}const value=ed.document.getText(ed.selection).trim();if(!value)return;const c=config(), raw=c.get('documentationLinks',[]), arr=Array.isArray(raw)?raw:[];const found=arr.find(x=>x&&x.text===value);if(found&&found.active!==false){vscode.window.showInformationMessage(`Auto Bookmarks already contains: ${value}`);return;}if(found){await c.update('documentationLinks',arr.map(x=>x===found?withActive({...x,active:true}):x),vscode.ConfigurationTarget.Global);vscode.window.showInformationMessage(`Re-enabled Auto Bookmark search text: ${value}`);return;}await c.update('documentationLinks',[...arr,{text:value,active:true,color:colorUtils.randomColor(arr.map(x=>x&&x.color))}],vscode.ConfigurationTarget.Global);scheduleRefresh();vscode.window.showInformationMessage(`Added Auto Bookmark search text: ${value}`);}),
+  vscode.commands.registerCommand('autoBookmarks.reveal',async x=>{if(x.unsynced){const p=new vscode.Position(x.line,x.character);await vscode.commands.executeCommand('vscode.open',vscode.Uri.file(x.file),{selection:new vscode.Range(p,p),preview:false});return;}const d=await vscode.workspace.openTextDocument(x.file),ed=await vscode.window.showTextDocument(d);const p=new vscode.Position(x.line,x.character);ed.selection=new vscode.Selection(p,p);ed.revealRange(new vscode.Range(p,p),vscode.TextEditorRevealType.InCenter);}),
   vscode.commands.registerCommand(DOC_COMMAND,openDocumentation),
   vscode.languages.registerCodeActionsProvider(DOC_SELECTOR,new DocumentationLinkProvider(),{providedCodeActionKinds:DocumentationLinkProvider.providedCodeActionKinds}),
   vscode.window.onDidChangeActiveTextEditor(scheduleRefresh),
   vscode.window.onDidChangeVisibleTextEditors(scheduleRefresh),
+  ...(vscode.window.tabGroups&&vscode.window.tabGroups.onDidChangeTabs?[vscode.window.tabGroups.onDidChangeTabs(scheduleRefresh)]:[]), // the only signal for the active tab when the file is not a TextDocument
+  ...(vscode.window.onDidChangeWindowState?[vscode.window.onDidChangeWindowState(e=>{if(e.focused&&largeTarget())scheduleRefresh();})]:[]), // pick up changes made to a big file outside VS Code
   // Immediate (not debounced) and limited to the one editor, so the strip is gone before VS Code decides where the lightbulb goes.
   vscode.window.onDidChangeTextEditorSelection(e=>{const ed=e.textEditor,next=skipLine(ed);if(decorations.skipped.get(ed)!==next)decorations.apply([ed],getBookmarks(),scanFor,skipLine,highlightStyle());}),
   vscode.workspace.onDidChangeTextDocument(e=>{
@@ -564,4 +699,4 @@ function activate(context){
  migrateLegacySettings(context).catch(()=>{}).then(migrateActiveFlags).catch(()=>{});
  // Open custom settings from the title action available via Command Palette.
 }
-module.exports={activate,deactivate(){scanCache.clear();oversizedNotified.clear();bookmarkCache=null;matcherCache=null;}};
+module.exports={activate,deactivate(){largeState=null;largeBusy=null;scanCache.clear();oversizedNotified.clear();bookmarkCache=null;matcherCache=null;}};

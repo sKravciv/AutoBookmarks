@@ -2,7 +2,7 @@
   "name": "auto-bookmarks",
   "displayName": "Auto Bookmarks",
   "description": "Automatically find configured text markers and navigate grouped occurrences from the Activity Bar.",
-  "version": "2.6.0",
+  "version": "2.7.1",
   "publisher": "skravciv",
   "icon": "media/icon.png",
   "galleryBanner": {

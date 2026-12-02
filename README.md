@@ -15,7 +15,8 @@ It is useful for quickly navigating recurring code patterns such as `TODO`, `FIX
 - **Active** checkbox per bookmark: temporarily switch a search text off without deleting it.
 - Supports configurable file extensions.
 - Supports case-sensitive or case-insensitive matching.
-- Provides a dedicated **Auto Bookmarks Settings** page with one **Bookmarks** table for search texts, colors and documentation links.
+- Provides a dedicated **Auto Bookmarks Settings** page with one **Bookmarks** table for search texts, colors and documentation links. The page fits the window; the list shows 5 rows and scrolls, and can be ordered by any column.
+- New bookmarks get a random color.
 - Add new search text directly from the editor context menu.
 - Optional documentation link per bookmark: put the cursor on the text and the lightbulb (Quick Fix) opens its documentation page.
 - Skips files above a configurable size limit and caches scan results, so large files stay responsive.
@@ -23,7 +24,18 @@ It is useful for quickly navigating recurring code patterns such as `TODO`, `FIX
 
 ## Version
 
-Current version: **2.6.0**
+Current version: **2.7.1**
+
+### What's new in 2.7.1
+
+- **Very large files work again.** VS Code does not give documents above 50 MB to extensions, so nothing was found in them (for example in a 108 MB file) regardless of `autoBookmarks.maxFileSizeMB`. Auto Bookmarks now reads such a file from disk when its tab is active and lists the matches as usual. See *Very Large Files* below.
+- The Bookmarks list on the settings page now shows **5 rows** before it scrolls.
+
+### What's new in 2.7.0
+
+- **Random color for every new bookmark.** New bookmarks (**+ Add Bookmark** and **Add Selected Text**) no longer all start blue; each gets a color no other bookmark uses yet.
+- **The settings page fits the window.** The **Bookmarks** list shows 6 rows and scrolls for the rest, with the column headers staying visible. The save buttons stay at the bottom of the window.
+- **Order by.** Sort the Bookmarks list by **Active**, **Search Text**, **Color** or **Documentation URL**, ascending or descending, with the **Order by** control or by clicking a column header. The list is saved in the order shown.
 
 ### What's new in 2.6.0
 
@@ -76,7 +88,7 @@ Current version: **2.6.0**
 Download the VSIX package:
 
 ```text
-auto-bookmarks-2.6.0.vsix
+auto-bookmarks-2.7.1.vsix
 ```
 
 ### Install in Visual Studio Code
@@ -93,7 +105,7 @@ auto-bookmarks-2.6.0.vsix
 5. Select:
 
    ```text
-   auto-bookmarks-2.6.0.vsix
+   auto-bookmarks-2.7.1.vsix
    ```
 
 6. Wait for the installation to complete.
@@ -114,7 +126,7 @@ auto-bookmarks-2.6.0.vsix
 You can also install the VSIX from a terminal:
 
 ```bash
-code --install-extension auto-bookmarks-2.6.0.vsix
+code --install-extension auto-bookmarks-2.7.1.vsix
 ```
 
 ## Using Auto Bookmarks
@@ -153,6 +165,10 @@ Edit the **Bookmarks** table (tick or untick **Active**, edit a text, color or l
 
 Use **Discard** to reload the saved values.
 
+The settings page always fits the window. The **Bookmarks** list shows 5 rows at a time and scrolls for the rest; the column headers stay visible, and **+ Add Bookmark** scrolls to the new row. New rows get a random color that no other bookmark uses.
+
+To sort the list, pick a column in **Order by** and toggle **Ascending** / **Descending**, or click a column header (click again to reverse). **Active** sorts active entries first when ascending, **Color** sorts by hue, and entries without a documentation URL always come last. Sorting reorders the rows and **Save settings** stores the list in that order; the groups in the sidebar follow the same order. Edits made after sorting do not re-sort the list until you sort again.
+
 All Auto Bookmarks settings are stored at the VS Code **User/Global** level. Your configuration therefore applies across workspaces and also works when you open an individual file without opening a workspace.
 
 ## Export and Import Settings
@@ -173,7 +189,7 @@ Example file:
 {
   "format": "auto-bookmarks-settings",
   "version": 1,
-  "exportedWith": "2.6.0",
+  "exportedWith": "2.7.1",
   "settings": {
     "documentationLinks": [
       { "text": "TODO", "active": true, "color": "#fbbf24" },
@@ -201,10 +217,18 @@ Then:
 
 1. Right-click the selected text.
 2. Choose **Auto Bookmarks: Add Selected Text**.
-3. The selected value is added to your **Bookmarks** list as an active entry with the default color. If it is already there but inactive, it is switched on again.
+3. The selected value is added to your **Bookmarks** list as an active entry with a random color. If it is already there but inactive, it is switched on again.
 4. Auto Bookmarks refreshes the detected occurrences.
 
 The context-menu command is available when text is selected in the editor.
+
+## Very Large Files
+
+VS Code only synchronizes documents up to 50 MB with extensions. Auto Bookmarks therefore reads a bigger file (for example a 100+ MB log or JSON export) **from disk** while its tab is active, and shows the matches in the sidebar and the badge. Click a match to open the file at that line.
+
+- Set `autoBookmarks.maxFileSizeMB` above the size of your file (the settings page has the field **Maximum file size (MB)**), and make sure its extension is in **File types** (or leave the list empty). `0` removes the limit; files above 400 MB are never scanned.
+- The saved content of the file is scanned (UTF-8, local files only). After the file changes on disk, return to the window or run **Auto Bookmarks: Refresh**.
+- VS Code gives extensions no editor object for such files, so there are no line highlights or overview ruler marks for them.
 
 ## Bookmarks
 
@@ -212,7 +236,7 @@ Everything Auto Bookmarks looks for lives in one list, `autoBookmarks.documentat
 
 - `text` - the text to find in the active file (required).
 - `active` - `true` (default when missing) or `false`. Only active entries are searched; inactive ones stay in the list but create no bookmarks or highlights.
-- `color` - the highlight color (default blue): a bar on the left edge of matching lines next to the gutter (see `autoBookmarks.highlightStyle`) and the editor **overview ruler**. The line text is not colored.
+- `color` - the highlight color (new bookmarks get a random one; blue is only the fallback for an entry without a color): a bar on the left edge of matching lines next to the gutter (see `autoBookmarks.highlightStyle`) and the editor **overview ruler**. The line text is not colored.
 - `url` - an optional `http` or `https` documentation link.
 
 For example:
@@ -365,7 +389,7 @@ npm run package    # renders media/icon.png from media/bookmark.svg, then runs v
 The package should produce:
 
 ```text
-auto-bookmarks-2.6.0.vsix
+auto-bookmarks-2.7.1.vsix
 ```
 
 The extension itself has no runtime dependencies. `media/bookmark.svg` is the source asset and the Activity Bar icon; `scripts/generate-icon.js` renders it to `media/icon.png` (256 x 256, on a dark plate so the light-grey glyph is visible on the Marketplace page) because the Marketplace does not accept SVG for the `icon` field. The PNG is regenerated on every `vsce package` / `vsce publish` through the `vscode:prepublish` script, and the committed copy is kept if the renderer is not installed.
@@ -379,16 +403,20 @@ AutoBookmarks/
 │   └── icon.png
 ├── scripts/
 │   └── generate-icon.js
+├── test/
+│   └── extension.test.js
+├── .gitignore
+├── .vscodeignore
 ├── CHANGELOG.md
 ├── LICENSE
 ├── README.md
-├── auto-bookmarks-2.6.0.vsix
+├── auto-bookmarks-2.7.1.vsix
 ├── extension.js
 ├── package-lock.json
 └── package.json
 ```
 
-`media/bookmark.svg` is the Activity Bar icon and the source of the Marketplace icon `media/icon.png`. `auto-bookmarks-2.6.0.vsix` is the ready-to-install package of the current version.
+`media/bookmark.svg` is the Activity Bar icon and the source of the Marketplace icon `media/icon.png`. `auto-bookmarks-2.7.1.vsix` is the ready-to-install package of the current version.
 
 ## License
 
